@@ -12,8 +12,8 @@ namespace LeanECS
 
         internal static int SparseSetIndex;
         internal static int StructIndex;
-        internal static Action<Entity>? Initer;
-        internal static Action? Destroyer;
+        internal static bool HasAddObservers;
+        internal static bool HasRemoveObservers;
         internal static Func<int, StructHeap>? HeapFactory;
 
         public static bool IsSparse => Storage == StorageType.SparseSet;
@@ -51,6 +51,9 @@ namespace LeanECS
         internal static int NextSparseSetIndex;
         private static readonly object _registerLock = new();
 
+        internal const int MaxComponentTypes = 128;
+        internal const int MaxTagTypes = 64;
+
         internal static ComponentID Register<T>() where T : unmanaged
         {
             if (ComponentType<T>.IsRegistered)
@@ -60,6 +63,10 @@ namespace LeanECS
             {
                 if (ComponentType<T>.IsRegistered)
                     return ComponentType<T>.ID;
+
+                if (NextComponentId >= MaxComponentTypes)
+                    throw new InvalidOperationException(
+                        $"Exceeded maximum of {MaxComponentTypes} component types");
 
                 var id = new ComponentID((ushort)NextComponentId++);
                 var storage = typeof(T).GetCustomAttributes(typeof(StorageTypeAttribute), false)
@@ -86,6 +93,10 @@ namespace LeanECS
             {
                 if (TagType<T>.IsRegistered)
                     return TagType<T>.ID;
+
+                if (NextTagId >= MaxTagTypes)
+                    throw new InvalidOperationException(
+                        $"Exceeded maximum of {MaxTagTypes} tag types");
 
                 var id = new TagID((ushort)NextTagId++);
                 TagType<T>.Register(id);

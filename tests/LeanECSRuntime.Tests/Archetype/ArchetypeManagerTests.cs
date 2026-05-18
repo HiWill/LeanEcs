@@ -1,3 +1,4 @@
+using LeanECS;
 using Xunit;
 
 namespace LeanECS.Tests.Archetype;
@@ -31,17 +32,19 @@ public class ArchetypeManagerTests
     }
 
     [Fact]
-    public void ChunksCreatedOnDemand()
+    public void ArchetypeStoresEntities()
     {
         var mgr = new ArchetypeManager();
         var comps = new BitSet(); comps.Set(0);
 
         var a = mgr.GetOrCreateArchetype(comps, BitSet.Zero);
-        var chunk = a.GetOrCreateChunk();
+        int row = a.AllocateRow();
+        a.EntityIds[row] = 42;
+        a.EntityVersions[row] = 1;
 
-        Assert.NotNull(chunk);
-        Assert.Equal(0, chunk.Count);
-        Assert.True(chunk.Columns.Length > 0);
+        Assert.Equal(1, a.EntityCount);
+        Assert.Equal(42, a.EntityIds[0]);
+        Assert.Equal(1, a.EntityVersions[0]);
     }
 
     [Fact]

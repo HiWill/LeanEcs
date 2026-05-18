@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Runtime.CompilerServices;
 
 namespace LeanECS
 {
@@ -44,15 +43,14 @@ namespace LeanECS
 
         public void SpawnImmediate()
         {
-            // Flush the pending component records for this spawn
             Entity entity = _world.Spawn();
-            // Process pending adds
-            while (_buffer.TryDequeue(out var cmd))
+            var records = _buffer.FlushPending();
+            for (int i = 0; i < records.Count; i++)
             {
+                var cmd = records[i];
                 if (cmd.Type == CommandType.AddComponent)
                 {
-                    // Look up type from struct index and call AddComponent
-                    // (simplified — full impl needs type dispatch)
+                    _world.AddComponentByIndex(entity, cmd.TypeIndex);
                 }
             }
         }
@@ -99,6 +97,13 @@ namespace LeanECS
             });
         }
 
+        internal List<CommandRecord> FlushPending()
+        {
+            var result = new List<CommandRecord>(_records);
+            _records.Clear();
+            return result;
+        }
+
         internal bool TryDequeue(out CommandRecord record)
         {
             if (_records.Count > 0)
@@ -121,10 +126,15 @@ namespace LeanECS
                         world.Spawn();
                         break;
                     case CommandType.Despawn:
-                        world.Despawn(record.Entity);
+                        if (world.Nodes[record.Entity.Id].IsAlive(record.Entity.Version))
+                            world.Despawn(record.Entity);
                         break;
-                    // AddComponent/RemoveComponent need type dispatch
-                    // (handled via Source Generator or runtime type lookup)
+                    case CommandType.AddComponent:
+                        world.AddComponentByIndex(record.Entity, record.TypeIndex);
+                        break;
+                    case CommandType.RemoveComponent:
+                        world.RemoveComponentByIndex(record.Entity, record.TypeIndex);
+                        break;
                 }
             }
             _records.Clear();

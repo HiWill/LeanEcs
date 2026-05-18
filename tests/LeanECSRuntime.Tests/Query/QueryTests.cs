@@ -1,4 +1,5 @@
 using System;
+using LeanECS.Tests.Core;
 using Xunit;
 
 namespace LeanECS.Tests.Query;

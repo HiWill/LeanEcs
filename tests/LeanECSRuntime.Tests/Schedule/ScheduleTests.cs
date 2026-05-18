@@ -1,3 +1,4 @@
+using LeanECS;
 using System;
 using System.Collections.Generic;
 using Xunit;
@@ -11,14 +12,14 @@ public class ScheduleTests
     private class TestSystem : ISystem
     {
         public int RunCount;
-        public void Update() => RunCount++;
+        public void Update(World _) => RunCount++;
     }
 
     private class ConditionalSystem : ISystem
     {
         public bool ShouldRun = true;
         public int RunCount;
-        public void Update() => RunCount++;
+        public void Update(World _) => RunCount++;
     }
 
     [Fact]
@@ -30,7 +31,8 @@ public class ScheduleTests
         group.Add(sys1);
         group.Add(sys2);
 
-        group.Update();
+        var w = new World();
+        group.Update(w);
 
         Assert.Equal(1, sys1.RunCount);
         Assert.Equal(1, sys2.RunCount);
@@ -41,7 +43,7 @@ public class ScheduleTests
     {
         var group = new SystemGroup("cfg");
         group.Add<TestSystem>();
-        group.Update();
+        group.Update(new World());
     }
 
     [Fact]
@@ -95,7 +97,7 @@ public class ScheduleTests
 
         group.Add<ConditionalSystem>().RunIf(() => false);
 
-        group.Update();
+        group.Update(new World());
     }
 
     [Fact]
@@ -124,6 +126,6 @@ public class ScheduleTests
         private readonly List<string> _log;
         public LogSystem(string name, List<string> log)
         { _name = name; _log = log; }
-        public void Update() => _log.Add(_name);
+        public void Update(World _) => _log.Add(_name);
     }
 }

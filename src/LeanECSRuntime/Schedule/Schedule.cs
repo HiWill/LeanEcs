@@ -1,12 +1,11 @@
 using System;
 using System.Collections.Generic;
-using System.Runtime.CompilerServices;
 
 namespace LeanECS
 {
     public interface ISystem
     {
-        void Update();
+        void Update(World world);
     }
 
     public class SystemNode
@@ -19,6 +18,7 @@ namespace LeanECS
         public readonly List<SystemNode> DependsOn = new();
         public readonly List<SystemNode> DependedBy = new();
         public Func<bool>? Condition;
+        public int TopoLevel = -1;
 
         public SystemNode(ISystem instance)
         {
@@ -34,6 +34,7 @@ namespace LeanECS
     {
         public string Name { get; }
         private readonly List<SystemNode> _systems = new();
+        internal readonly Dictionary<Type, SystemNode> _typeMap = new();
 
         public SystemGroup(string name) => Name = name;
 
@@ -41,20 +42,24 @@ namespace LeanECS
         {
             var node = new SystemNode(new T());
             _systems.Add(node);
-            return new SystemConfigurator<T>(node);
+            _typeMap[typeof(T)] = node;
+            return new SystemConfigurator<T>(node, this);
         }
 
-        public void Add(ISystem system)
+        public SystemNode Add(ISystem system)
         {
-            _systems.Add(new SystemNode(system));
+            var node = new SystemNode(system);
+            _systems.Add(node);
+            _typeMap[system.GetType()] = node;
+            return node;
         }
 
-        public void Update()
+        public void Update(World world)
         {
             foreach (var node in _systems)
             {
                 if (node.Condition == null || node.Condition())
-                    node.Instance.Update();
+                    node.Instance.Update(world);
             }
         }
 
@@ -64,8 +69,13 @@ namespace LeanECS
     public class SystemConfigurator<T> where T : ISystem
     {
         private readonly SystemNode _node;
+        private readonly SystemGroup _group;
 
-        internal SystemConfigurator(SystemNode node) => _node = node;
+        internal SystemConfigurator(SystemNode node, SystemGroup group)
+        {
+            _node = node;
+            _group = group;
+        }
 
         public SystemConfigurator<T> Reads<TComp>() where TComp : unmanaged
         {
@@ -81,13 +91,21 @@ namespace LeanECS
 
         public SystemConfigurator<T> After<TDep>() where TDep : ISystem
         {
-            // Ordering constraint resolved during Schedule.Build()
-            // Stored as metadata for DAG construction
+            if (_group._typeMap.TryGetValue(typeof(TDep), out var depNode))
+            {
+                _node.DependsOn.Add(depNode);
+                depNode.DependedBy.Add(_node);
+            }
             return this;
         }
 
         public SystemConfigurator<T> Before<TDep>() where TDep : ISystem
         {
+            if (_group._typeMap.TryGetValue(typeof(TDep), out var depNode))
+            {
+                depNode.DependsOn.Add(_node);
+                _node.DependedBy.Add(depNode);
+            }
             return this;
         }
 
@@ -102,6 +120,8 @@ namespace LeanECS
     {
         private readonly List<SystemGroup> _groups = new();
         private ScheduleMode _mode;
+        private List<List<SystemNode>>? _layers;
+        private bool _dagBuilt;
 
         public ScheduleMode Mode => _mode;
 
@@ -142,44 +162,109 @@ namespace LeanECS
 
         private void ExecuteSequential(World world)
         {
-            // Zero-overhead path: linear foreach
-            // Equivalent to Friflo's SystemGroup.Update()
             for (int g = 0; g < _groups.Count; g++)
-            {
-                _groups[g].Update();
-            }
+                _groups[g].Update(world);
         }
 
         private void ExecuteDebugSequential(World world)
         {
-            // Same as Sequential but with runtime conflict detection
-            // (warns on detected conflicts but does not prevent execution)
             for (int g = 0; g < _groups.Count; g++)
-            {
-                _groups[g].Update();
-            }
+                _groups[g].Update(world);
         }
 
         private void ExecuteParallel(World world)
         {
-            // DAG-based parallel execution
-            // 1. Build dependency graph from .After()/.Before() constraints
-            // 2. Topological sort → layers
-            // 3. Within each layer, conflict-group systems
-            // 4. Parallel.ForEach per layer
-            // 5. Sync point between layers (flush CommandBuffers)
-
-            // Simplified: just sequential for now
-            ExecuteSequential(world);
+            if (!_dagBuilt) Build();
+            if (_layers == null)
+            {
+                ExecuteSequential(world);
+                return;
+            }
+            for (int l = 0; l < _layers!.Count; l++)
+            {
+                var layer = _layers[l];
+                for (int s = 0; s < layer.Count; s++)
+                {
+                    var node = layer[s];
+                    if (node.Condition == null || node.Condition())
+                        node.Instance.Update(world);
+                }
+            }
         }
 
         public void Build()
         {
             if (_mode == ScheduleMode.Sequential)
-                return; // no build needed for sequential
+            {
+                _dagBuilt = true;
+                return;
+            }
 
-            // Build DAG for DebugSequential / FullParallel
-            // Perform topological sort, detect cycles, create layers
+            var allSystems = new List<SystemNode>();
+            for (int g = 0; g < _groups.Count; g++)
+            {
+                foreach (var node in _groups[g].Systems)
+                {
+                    if (!allSystems.Contains(node))
+                        allSystems.Add(node);
+                }
+            }
+
+            var visited = new HashSet<SystemNode>();
+            var onStack = new HashSet<SystemNode>();
+            var order = new List<SystemNode>();
+
+            bool DetectCycle(SystemNode node)
+            {
+                if (onStack.Contains(node)) return true;
+                if (visited.Contains(node)) return false;
+                visited.Add(node);
+                onStack.Add(node);
+                foreach (var dep in node.DependsOn)
+                {
+                    if (DetectCycle(dep)) return true;
+                }
+                onStack.Remove(node);
+                order.Add(node);
+                return false;
+            }
+
+            for (int i = 0; i < allSystems.Count; i++)
+            {
+                if (!visited.Contains(allSystems[i]))
+                {
+                    if (DetectCycle(allSystems[i]))
+                    {
+                        _layers = null;
+                        _dagBuilt = true;
+                        return;
+                    }
+                }
+            }
+
+            order.Reverse();
+            for (int i = 0; i < order.Count; i++)
+                order[i].TopoLevel = i;
+
+            var levels = new List<List<SystemNode>>();
+            var levelMap = new Dictionary<int, int>();
+            foreach (var node in order)
+            {
+                int level = 0;
+                foreach (var dep in node.DependsOn)
+                    level = Math.Max(level, dep.TopoLevel + 1);
+                node.TopoLevel = level;
+                if (!levelMap.TryGetValue(level, out var idx))
+                {
+                    idx = levels.Count;
+                    levels.Add(new List<SystemNode>());
+                    levelMap[level] = idx;
+                }
+                levels[idx].Add(node);
+            }
+
+            _layers = levels;
+            _dagBuilt = true;
         }
     }
 }

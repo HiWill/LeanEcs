@@ -21,6 +21,9 @@
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
       <_Parameter1>LeanECSRuntime.Tests</_Parameter1>
     </AssemblyAttribute>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>LeanECSRuntime.Benchmarks</_Parameter1>
+    </AssemblyAttribute>
   </ItemGroup>
 
 </Project>

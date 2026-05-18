@@ -15,8 +15,9 @@ namespace LeanECS
         public abstract Type ComponentType { get; }
         public abstract StructHeap CreateNew(int capacity);
         public abstract void CopyTo(StructHeap dest, int srcRow, int destRow);
-        public abstract void MoveLastTo(int srcRow, int count);
+        public abstract void MoveLastTo(int from, int last);
         public abstract void SetDefault(int row);
+        public abstract void EnsureCapacity(int min);
     }
 
     public sealed class StructHeap<T> : StructHeap where T : unmanaged
@@ -41,14 +42,23 @@ namespace LeanECS
             dst.Components[destRow] = Components[srcRow];
         }
 
-        public override void MoveLastTo(int srcRow, int count)
+        public override void MoveLastTo(int from, int last)
         {
-            Components[srcRow] = Components[count - 1];
+            Components[from] = Components[last];
         }
 
         public override void SetDefault(int row)
         {
             Components[row] = default;
+        }
+
+        public override void EnsureCapacity(int min)
+        {
+            if (Components.Length < min)
+            {
+                var newSize = Math.Max(Components.Length * 2, min);
+                Array.Resize(ref Components, newSize);
+            }
         }
     }
 }

@@ -40,14 +40,17 @@ namespace LeanECS
         internal Dictionary<int, List<Subscriber>>? _onAdd;
         internal Dictionary<int, List<Subscriber>>? _onRemove;
         internal List<Subscriber>? _onDespawn;
+        internal HashSet<int> _addObservedTypes = new();
+        internal HashSet<int> _removeObservedTypes = new();
 
         private int _nextId;
 
         public Observer OnAdd<T>(Action<Entity, T> handler) where T : unmanaged
         {
             ComponentRegistry.Register<T>();
-            _onAdd ??= new Dictionary<int, List<Subscriber>>();
             int si = ComponentType<T>.StructIndex;
+            _addObservedTypes.Add(si);
+            _onAdd ??= new Dictionary<int, List<Subscriber>>();
             if (!_onAdd.TryGetValue(si, out var list))
             {
                 list = new List<Subscriber>();
@@ -61,8 +64,9 @@ namespace LeanECS
         public Observer OnRemove<T>(Action<Entity, T> handler) where T : unmanaged
         {
             ComponentRegistry.Register<T>();
-            _onRemove ??= new Dictionary<int, List<Subscriber>>();
             int si = ComponentType<T>.StructIndex;
+            _removeObservedTypes.Add(si);
+            _onRemove ??= new Dictionary<int, List<Subscriber>>();
             if (!_onRemove.TryGetValue(si, out var list))
             {
                 list = new List<Subscriber>();
@@ -84,8 +88,9 @@ namespace LeanECS
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void FireOnAdd<T>(Entity entity, ref T component) where T : unmanaged
         {
-            if (_onAdd == null) return;
             int si = ComponentType<T>.StructIndex;
+            if (!_addObservedTypes.Contains(si)) return;
+            if (_onAdd == null) return;
             if (!_onAdd.TryGetValue(si, out var list)) return;
             T copy = component;
             for (int i = 0; i < list.Count; i++)
@@ -95,8 +100,9 @@ namespace LeanECS
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void FireOnRemove<T>(Entity entity, ref T component) where T : unmanaged
         {
-            if (_onRemove == null) return;
             int si = ComponentType<T>.StructIndex;
+            if (!_removeObservedTypes.Contains(si)) return;
+            if (_onRemove == null) return;
             if (!_onRemove.TryGetValue(si, out var list)) return;
             T copy = component;
             for (int i = 0; i < list.Count; i++)
@@ -116,10 +122,10 @@ namespace LeanECS
             switch (kind)
             {
                 case EventKind.OnAdd:
-                    RemoveFromDict(_onAdd, structIndex, id);
+                    RemoveFromDict(_onAdd, structIndex, id, _addObservedTypes);
                     break;
                 case EventKind.OnRemove:
-                    RemoveFromDict(_onRemove, structIndex, id);
+                    RemoveFromDict(_onRemove, structIndex, id, _removeObservedTypes);
                     break;
                 case EventKind.OnDespawn:
                     RemoveFromList(_onDespawn, id);
@@ -127,7 +133,7 @@ namespace LeanECS
             }
         }
 
-        private static void RemoveFromDict(Dictionary<int, List<Subscriber>>? dict, int structIndex, int id)
+        private static void RemoveFromDict(Dictionary<int, List<Subscriber>>? dict, int structIndex, int id, HashSet<int> observedTypes)
         {
             if (dict == null) return;
             if (!dict.TryGetValue(structIndex, out var list)) return;
@@ -136,7 +142,11 @@ namespace LeanECS
                 if (list[i].Id == id)
                 {
                     list.RemoveAt(i);
-                    if (list.Count == 0) dict.Remove(structIndex);
+                    if (list.Count == 0)
+                    {
+                        dict.Remove(structIndex);
+                        observedTypes.Remove(structIndex);
+                    }
                     return;
                 }
             }

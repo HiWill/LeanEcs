@@ -7,35 +7,35 @@
 ## 1. 总体架构
 
 ```
-                    ┌────────────────────────────┐
-                    │      Source Generator      │
-                    │  (Roslyn IIncrementalGen)  │
-                    │  组件注册 / Schema / 注入   │
-                    └────────────┬───────────────┘
-                                 │ 编译时生成代码
-                                 ▼
+                     ┌────────────────────────────┐
+                     │      Source Generator      │
+                     │  (Roslyn IIncrementalGen)  │
+                     │  组件注册 / Schema / 注入   │
+                     └────────────┬───────────────┘
+                                  │ 编译时生成代码
+                                  ▼
 ┌──────────────────────────────────────────────────────────────────┐
 │                          World                                   │
 │                                                                  │
 │  ┌──────────────┐  ┌──────────────┐  ┌────────────────────────┐ │
 │  │  EntityNode[] │  │   Resources  │  │       Events           │ │
 │  │  (by ID)     │  │  Dict<Type,  │  │  变更追踪 / 回调队列    │ │
-│  │               │  │   object>   │  │                        │ │
+│  │               │  │   object>   │  │  HasObservers 快速路径  │ │
 │  └──────┬───────┘  └──────────────┘  └────────────────────────┘ │
 │         │                                                       │
 │         ▼                                                       │
 │  ┌──────────────────────────────────────────────────────────┐   │
 │  │  ArchetypeManager                                        │   │
-│  │    HashSet<ArchetypeKey> → Archetype 查找/创建            │   │
+│  │    Dictionary<BitSet×2, Archetype> → O(1) 查找           │   │
 │  │                                                          │   │
 │  │  Archetype:                                              │   │
 │  │    ┌─────────────────────────────────────────────┐       │   │
-│  │    │  列式 SoA 存储（单一连续数组，无 Chunk 列表） │       │   │
+│  │    │  单一大数组 SoA 存储（无 Chunk 列表）        │       │   │
 │  │    │                                             │       │   │
-│  │    │  StructHeap[] Columns   组件列数组           │       │   │
-│  │    │  int[]        ColumnMap  structIndex→colIdx  │       │   │
-│  │    │  int[]        EntityIds  实体ID数组           │       │   │
-│  │    │  ushort[]     EntityVersions 版本号数组      │       │   │
+│  │    │  StructHeap[] Columns      组件列数组        │       │   │
+│  │    │  int[]        ColumnMap    structIndex→col  │       │   │
+│  │    │  int[]        EntityIds   实体ID数组         │       │   │
+│  │    │  ushort[]     EntityVersions 版本号数组     │       │   │
 │  │    │  uint[]       SparseMasks  稀疏组件位图      │       │   │
 │  │    │  Tick[]       AddTicks / ChangeTicks         │       │   │
 │  │    │  int          EntityCount / Capacity         │       │   │
@@ -64,7 +64,7 @@
 │                                                                    │
 │  Query<Pos, Vel>                                                   │
 │    ├── With<T>, Without<T>, Changed<T>, Added<T>                 │
-│    ├── Chunks → Span<Pos>, Span<Vel>                              │
+│    ├── Chunks → Span<Pos>, Span<Vel>（逻辑分片）                  │
 │    └── ForEachEntity (回调)                                       │
 └──────────────────────────────────────────────────────────────────┘
          │
@@ -88,15 +88,15 @@
 
 ## 2. 设计决策：与 Frent/Friflo 的对比
 
-| 设计点 | Frent | Friflo.Engine.ECS | LeanECS (本方案) | 理由 |
-|--------|-------|-------------------|------------------|------|
-| Archetype 存储 | 单一大数组，2x 扩容 | 单一大数组，2x 扩容 + shrink | 单一大数组，2x 扩容 + shrink | Chunk 列表带来索引失效风险和管理复杂度，单一数组更简单可靠 |
-| Archetype 边跳转 | `ArchetypeEdgeKey` + 全局边表 + inline cache | `TypeCache` (4 路 LRU, 24B) | `TypeCache` (Friflo 方案) | 更简洁，24 字节，足够覆盖常见组件数 |
+| 设计点 | Frent | Friflo.Engine.ECS | LeanECS | 理由 |
+|--------|-------|-------------------|---------|------|
+| Archetype 存储 | 单一大数组，2x 扩容 | 单一大数组，2x 扩容 + shrink | 单一大数组，2x 扩容 + shrink | Chunk 列表带来索引失效风险和管理复杂度，单一数组更简单可靠（Frent/Friflo 已验证） |
+| Archetype 边跳转 | `FastLookup` 8 路 inline cache + `ArchetypeGraphEdges` 全局边表 | `TypeCache` 4 路 LRU (24B) | `TypeCache` (Friflo 方案) | 更简洁，24 字节，足够覆盖常见组件数 |
 | Entity 布局 | 8B (int id + ushort ver + ushort worldId) | 16B (ptr store + int id + short rev) | 8B (Frent 方案) | 值类型无 GC，可通过 WorldId 查 store |
-| EntityNode 间接层 | `EntityLocation` (16B: Archetype + Index + Flags + Version) | `EntityNode` (16B: Archetype + compIndex + revision) | `EntityNode` (16B: Archetype + RowIndex + Revision + Flags) | 三者等价，16 字节对齐 |
+| EntityNode 间接层 | `EntityLocation` (16B: Archetype+RowIndex+Flags+Version) | `EntityNode` (24B: Archetype+compIndex+revision+isOwner+isLinked+eventFlags) | `EntityNode` (16B: Archetype+RowIndex+Revision+Flags) | 三者等价，但 16 字节紧凑对齐 Frent 方案 |
 | Component 注册 | 全局 static `Component<T>` | 全局 static `StructInfo<T>` + per-store `EntitySchema` | 全局 static `ComponentType<T>` (v1)，后续迁移到 per-World | 先保持简单，v2 考虑 per-World |
-| CommandBuffer | `FastStack<AddComponent>` 等分类型栈 | `ComponentCommands<T>` 按类型分桶 | 按类型分桶 (Friflo 方案) | 类型安全，Playback 可批量迁移 archetype |
-| 事件系统 | `EntityFlags` bit 标记 + 惰性 `EventRecord` | Store 级 delegate + entity 级 `Dictionary` | `HasObservers` flag 快速路径 | 热路径从字典查找优化为一次 static bool 读取 |
+| CommandBuffer | `FastStack<AddComponent>` 等分操作类型栈 | `ComponentCommands<T>` 按类型分桶 | 按类型分桶 (Friflo 方案) | 类型安全，Playback 可批量迁移 archetype |
+| 事件系统 | `EntityFlags` bit 标记 + 惰性 `EventRecord` | Store 级 delegate + entity 级 `HasEventFlags` | `HasObservers` flag 快速路径 + `EventDispatcher` | 热路径从字典查找优化为一次 static bool 读取 |
 | Query 生成 | `[Variadic]` Source Generator 手动展开 | CodeGen 项目生成 .cs 文件 | Source Generator (Frent 方案) | 编译期生成，无反射 |
 | SparseSet | `ComponentSparseSetBase` + 泛型子类 | 无（Friflo 不支持 SparseSet） | `ComponentSparseSet<T>` + `WorldSparseSetTable` | Frent 和本方案的核心特性 |
 
@@ -122,35 +122,37 @@ readonly struct Entity : IEquatable<Entity>
 Entity 不存储 Archetype 位置信息 —— 通过 `World.EntityNode[Id]` 查找：
 
 ```csharp
+[StructLayout(LayoutKind.Explicit, Size = 16)]
 struct EntityNode
 {
-    Archetype  Archetype;     // 所属 Archetype (null = dead)
-    int        RowIndex;      // 在 Archetype 中的行号
-    ushort     Revision;      // 当前版本（与 Entity.Version 比较校验）
-    ushort     Flags;         // 事件标志位
+    [FieldOffset(0)] Archetype  Archetype;     // 所属 Archetype (null = dead)
+    [FieldOffset(8)] int        RowIndex;      // 在 Archetype 中的行号
+    [FieldOffset(12)] ushort    Revision;      // 当前版本（与 Entity.Version 比较校验）
+    [FieldOffset(14)] ushort    Flags;         // 事件标志位
 }
 ```
 
 - **16 字节**（8 字节指针 + 4 字节 int + 2 字节 ushort × 2）
 - `Flags` 低 12 位可存事件标志（HasAddObservers 等），高 4 位存 HasSparse/IsOwner/IsLinked
+- `RowIndex` 是 flat 的，不存在 ChunkIndex + SlotInChunk 两级索引
 
 ---
 
 ## 4. Archetype（单一连续数组存储）
 
-**核心设计变更**：移除 `List<Chunk>` 设计，改为每个 Archetype 直接持有单一连续数组。
+**核心设计**：每个 Archetype 直接持有单一连续数组。**没有 Chunk 列表。**
 
 **原因**：
 1. Chunk 列表删除空 Chunk 后索引失效（EntityNode.ChunkIndex 不更新）
 2. 跨 Chunk 迭代增加分支预测开销
-3. Frent 和 Friflo 均采用单一数组方案
-4. 管理 Chunk 分配/释放的复杂度不值得（Chunk 容量 128 对大多数 archetype 偏小）
+3. Frent 和 Friflo 均采用单一数组方案，Friflo 明确废弃了 Chunk（`StructChunk<T>` 标记 `[Obsolete]`）
+4. 管理 Chunk 分配/释放的复杂度不值得
 
 ```csharp
 class Archetype
 {
     // 标识
-    ArchetypeId     Id;
+    ArchetypeID     Id;
     BitSet          ComponentTypes;   // 256-bit 位图
     BitSet          Tags;             // 256-bit 位图
 
@@ -211,8 +213,8 @@ struct TypeCache
 ```
 
 AddComponent 查找路径：
-1. `srcArch.ComponentAdd.FindType(structIndex)` → O(1) hit
-2. Miss → 查 `ArchetypeManager` HashSet
+1. `srcArch.ComponentAdd.FindType(structIndex)` → O(1) hit → 直接跳转
+2. Miss → 查 `ArchetypeManager.GetOrCreateArchetype` 字典查找
 3. 找到后 `srcArch.ComponentAdd.Cache(structIndex, dstArch)`
 
 ### 4.2 容量管理
@@ -221,6 +223,7 @@ AddComponent 查找路径：
 增长: EntityCount == Capacity → Resize(Capacity * 2)
 缩容: EntityCount < Capacity / 4 → Resize(Capacity / 2)
 最小容量: 64（避免频繁 resize）
+最大组件类型: 128（BitSet 限制，ComponentRegistry.Register 时校验）
 ```
 
 ### 4.3 Swap-Remove
@@ -261,17 +264,11 @@ abstract class StructHeap
     abstract void CopyTo(StructHeap dest, int srcRow, int destRow);
     abstract void MoveLastTo(int from, int last);
     abstract void SetDefault(int row);
-    abstract void ResizeComponents(int capacity, int count);
 }
 
 sealed class StructHeap<T> : StructHeap where T : unmanaged
 {
     T[] Components;
-
-    public override void ResizeComponents(int capacity, int count)
-    {
-        Array.Resize(ref Components, capacity);
-    }
 }
 ```
 
@@ -289,22 +286,17 @@ struct BitSet : IEquatable<BitSet>
     [FieldOffset(24)] long _b3;
 
     // 位分配:
-    //   Bits 0-127:   128 种 Table 组件类型
+    //   Bits 0-127:   128 种组件类型（受 ComponentBits 限制）
     //   Bits 128-191: 64 种 Tag 类型
-    //   Bits 192-255: 64 种预留
+    //   Bits 192-255: 保留
 
     // 操作: Set, Clear, Has, HasAll, HasAny
     // 运算符: |, &, ~, -
-    // 工具: PopCount, ForEachSetBit
+    // 工具: PopCount (BitOperations on NET8.0), ForEachSetBit
 }
 ```
 
-**ArchetypeManager 查找 key** 使用完整的 BitSet（4 × long），而非只取前 128 位：
-
-```csharp
-// key = (ComponentTypes._b0, _b1, _b2, _b3, Tags._b0, _b1)
-// 用预计算的 HashCode 避免每次查字典都算
-```
+**ArchetypeManager 查找 key** 使用完整 BitSet（所有 4 个 long + tags 2 long = 6 元组）。
 
 ---
 
@@ -358,7 +350,7 @@ var query = world.Query<Position, Velocity>()
     .Build();
 ```
 
-### 9.2 Chunk 迭代
+### 9.2 Chunk 迭代（逻辑分片）
 
 由于 Archetype 是单一连续数组，Query 迭代时按逻辑分片（如每 1024 行）暴露为 "Chunk"：
 
@@ -372,7 +364,7 @@ foreach (var chunk in query.Chunks)
 
     for (int i = 0; i < chunk.Length; i++)
     {
-        // 可构造正确的 Entity
+        // 可构造正确的 Entity（含正确版本号）
         var entity = new Entity(entities[i], versions[i], worldId);
         positions[i].X += velocities[i].X;
     }
@@ -605,7 +597,7 @@ ref T GetComponent<T>(Entity entity)
 2. **类型安全**：优先泛型，避免类型擦除（StructHeap<T>）
 3. **缓存友好**：SoA 列式布局 + Span<T> 暴露
 4. **编译期付出，运行时受益**：Source Generator 替代反射
-5. **单一数组 Archetype**：避免 Chunk 列表带来的索引失效和管理复杂度
+5. **单一数组 Archetype**：避免 Chunk 列表带来的索引失效和管理复杂度（Frent/Friflo 已验证）
 6. **O(1) 边跳转**：TypeCache 4 路 LRU 缓存 Archetype 迁移
 
 ---

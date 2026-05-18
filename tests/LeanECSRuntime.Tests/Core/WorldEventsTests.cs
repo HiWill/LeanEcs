@@ -1,3 +1,4 @@
+using LeanECS;
 using Xunit;
 
 namespace LeanECS.Tests.Core;

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 
 namespace LeanECS
 {
@@ -9,76 +10,139 @@ namespace LeanECS
         public readonly BitSet ComponentTypes;
         public readonly BitSet Tags;
 
-        internal List<Chunk> Chunks;
-        internal int EntityCount;
+        internal const int MinCapacity = 64;
 
-        internal Archetype?[] CachedWith;
-        internal Archetype?[] CachedWithout;
-        internal Archetype?[] CachedWithTag;
-        internal Archetype?[] CachedWithoutTag;
+        internal StructHeap[] Columns;
+        internal int[] ColumnMap;
+        internal int[] EntityIds;
+        internal ushort[] EntityVersions;
+        internal uint[] SparseMasks;
+        internal Tick[] AddTicks;
+        internal Tick[] ChangeTicks;
+
+        internal int EntityCount;
+        internal int Capacity;
+
+        internal TypeCache ComponentAdd;
+        internal TypeCache ComponentRemove;
 
         public Archetype(ArchetypeID id, BitSet componentTypes, BitSet tags)
         {
             Id = id;
             ComponentTypes = componentTypes;
             Tags = tags;
-            Chunks = new List<Chunk>();
-            EntityCount = 0;
+            Capacity = MinCapacity;
 
-            int maxIds = Math.Max(ComponentRegistry.NextComponentId, ComponentRegistry.NextTagId) + 8;
-            CachedWith = new Archetype?[maxIds];
-            CachedWithout = new Archetype?[maxIds];
-            CachedWithTag = new Archetype?[maxIds];
-            CachedWithoutTag = new Archetype?[maxIds];
-        }
+            int compCount = componentTypes.PopCount();
+            Columns = new StructHeap[compCount];
+            ColumnMap = new int[Math.Max(ComponentRegistry.NextComponentId + 8, 64)];
+            Array.Fill(ColumnMap, -1);
 
-        internal Chunk GetOrCreateChunk()
-        {
-            for (int i = 0; i < Chunks.Count; i++)
+            int col = 0;
+            componentTypes.ForEachSetBit(si =>
             {
-                if (Chunks[i].Count < Chunk.Capacity)
-                    return Chunks[i];
-            }
-            var chunk = new Chunk(ComponentTypes);
-            Chunks.Add(chunk);
-            return chunk;
-        }
-
-        internal int FindChunkForEntity(int entityId, out int chunkIndex, out int slot)
-        {
-            for (int ci = 0; ci < Chunks.Count; ci++)
-            {
-                var c = Chunks[ci];
-                for (int si = 0; si < c.Count; si++)
+                if (si < ComponentRegistry.HeapFactories.Count)
                 {
-                    if (c.EntityIds[si] == entityId)
-                    {
-                        chunkIndex = ci;
-                        slot = si;
-                        return 0;
-                    }
+                    Columns[col] = ComponentRegistry.HeapFactories[si](Capacity);
+                    ColumnMap[si] = col;
+                    col++;
                 }
+            });
+
+            EntityIds = new int[Capacity];
+            EntityVersions = new ushort[Capacity];
+            SparseMasks = new uint[Capacity];
+            AddTicks = new Tick[Capacity];
+            ChangeTicks = new Tick[Capacity];
+
+            ComponentAdd.Invalidate();
+            ComponentRemove.Invalidate();
+        }
+
+        internal int AllocateRow()
+        {
+            if (EntityCount >= Capacity)
+                Resize(Math.Max(Capacity * 2, MinCapacity));
+            return EntityCount++;
+        }
+
+        internal int RemoveRow(int row)
+        {
+            int last = EntityCount - 1;
+            int swappedId = -1;
+            if (row != last)
+            {
+                for (int i = 0; i < Columns.Length; i++)
+                    Columns[i].MoveLastTo(row, last);
+                EntityIds[row] = EntityIds[last];
+                EntityVersions[row] = EntityVersions[last];
+                SparseMasks[row] = SparseMasks[last];
+                AddTicks[row] = AddTicks[last];
+                ChangeTicks[row] = ChangeTicks[last];
+                swappedId = EntityIds[row];
             }
-            chunkIndex = -1;
-            slot = -1;
+            EntityCount--;
+            return swappedId;
+        }
+
+        internal void Resize(int newCapacity)
+        {
+            Array.Resize(ref EntityIds, newCapacity);
+            Array.Resize(ref EntityVersions, newCapacity);
+            Array.Resize(ref SparseMasks, newCapacity);
+            Array.Resize(ref AddTicks, newCapacity);
+            Array.Resize(ref ChangeTicks, newCapacity);
+            foreach (var heap in Columns)
+                heap.EnsureCapacity(newCapacity);
+            Capacity = newCapacity;
+        }
+
+        internal int GetColumnIndex(int structIndex)
+        {
+            if (structIndex < ColumnMap.Length)
+                return ColumnMap[structIndex];
             return -1;
         }
 
-        internal uint GetEntitySparseMask(int entityId)
+        internal void EnsureColumn(int structIndex)
         {
-            for (int ci = 0; ci < Chunks.Count; ci++)
-            {
-                var c = Chunks[ci];
-                for (int si = 0; si < c.Count; si++)
-                {
-                    if (c.EntityIds[si] == entityId)
-                        return c.SparseMasks[si];
-                }
-            }
-            return 0;
+            if (GetColumnIndex(structIndex) >= 0) return;
+
+            int colIdx = Columns.Length;
+            Array.Resize(ref Columns, colIdx + 1);
+            Columns[colIdx] = ComponentRegistry.HeapFactories[structIndex](Capacity);
+            if (structIndex >= ColumnMap.Length)
+                Array.Resize(ref ColumnMap, structIndex + 8);
+            ColumnMap[structIndex] = colIdx;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal ref T GetComponentRef<T>(int row) where T : unmanaged
+        {
+            int si = ComponentType<T>.StructIndex;
+            int colIdx = GetColumnIndex(si);
+            return ref ((StructHeap<T>)Columns[colIdx]).Components[row];
+        }
+
+        internal void SetSparseFlag(int row, int sparseIndex, bool value)
+        {
+            if (value)
+                SparseMasks[row] |= 1u << sparseIndex;
+            else
+                SparseMasks[row] &= ~(1u << sparseIndex);
+        }
+
+        internal bool HasSparse(int row, int sparseIndex) =>
+            (SparseMasks[row] & (1u << sparseIndex)) != 0;
+
+        internal void SetChanged(int row, Tick tick) => ChangeTicks[row] = tick;
+        internal void SetAdded(int row, Tick tick)
+        {
+            AddTicks[row] = tick;
+            ChangeTicks[row] = tick;
         }
 
         public override string ToString() =>
-            $"Arch({Id.RawIndex}) comps={ComponentTypes} tags={Tags} count={EntityCount} chunks={Chunks.Count}";
+            $"Arch({Id.RawIndex}) comps={ComponentTypes} tags={Tags} count={EntityCount}/{Capacity}";
     }
 }

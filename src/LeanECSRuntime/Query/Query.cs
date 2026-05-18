@@ -57,21 +57,20 @@ namespace LeanECS
         public void ForEachEntity(ForEachRef<T1> action)
         {
             if (!_built) Build();
+            int si1 = ComponentType<T1>.StructIndex;
             for (int a = 0; a < _cachedCount; a++)
             {
                 var arch = _cachedArchetypes[a];
-                for (int c = 0; c < arch.Chunks.Count; c++)
+                int col1 = arch.GetColumnIndex(si1);
+                if (col1 < 0) continue;
+                var h1 = (StructHeap<T1>)arch.Columns[col1];
+                var ids = arch.EntityIds;
+                var vers = arch.EntityVersions;
+                int count = arch.EntityCount;
+                for (int row = 0; row < count; row++)
                 {
-                    var chunk = arch.Chunks[c];
-                    int si = ComponentType<T1>.StructIndex;
-                    int colIdx = chunk.GetColumnIndex(si);
-                    if (colIdx < 0) continue;
-                    var heap = (StructHeap<T1>)chunk.Columns[colIdx];
-                    for (int s = 0; s < chunk.Count; s++)
-                    {
-                        var entity = new Entity(chunk.EntityIds[s], 0, (ushort)_world.WorldId);
-                        action(entity, ref heap.Components[s]);
-                    }
+                    var entity = new Entity(ids[row], vers[row], (ushort)_world.WorldId);
+                    action(entity, ref h1.Components[row]);
                 }
             }
         }
@@ -135,116 +134,27 @@ namespace LeanECS
         public void ForEachEntity(ForEachRef2<T1, T2> action)
         {
             if (!_built) Build();
+            int si1 = ComponentType<T1>.StructIndex;
+            int si2 = ComponentType<T2>.StructIndex;
             for (int a = 0; a < _cachedCount; a++)
             {
                 var arch = _cachedArchetypes[a];
-                for (int c = 0; c < arch.Chunks.Count; c++)
+                int col1 = arch.GetColumnIndex(si1);
+                int col2 = arch.GetColumnIndex(si2);
+                if (col1 < 0 || col2 < 0) continue;
+                var h1 = (StructHeap<T1>)arch.Columns[col1];
+                var h2 = (StructHeap<T2>)arch.Columns[col2];
+                var ids = arch.EntityIds;
+                var vers = arch.EntityVersions;
+                int count = arch.EntityCount;
+                for (int row = 0; row < count; row++)
                 {
-                    var chunk = arch.Chunks[c];
-                    int si1 = ComponentType<T1>.StructIndex;
-                    int si2 = ComponentType<T2>.StructIndex;
-                    int col1 = chunk.GetColumnIndex(si1);
-                    int col2 = chunk.GetColumnIndex(si2);
-                    if (col1 < 0 || col2 < 0) continue;
-                    var h1 = (StructHeap<T1>)chunk.Columns[col1];
-                    var h2 = (StructHeap<T2>)chunk.Columns[col2];
-                    for (int s = 0; s < chunk.Count; s++)
-                    {
-                        var entity = new Entity(chunk.EntityIds[s], 0, (ushort)_world.WorldId);
-                        action(entity, ref h1.Components[s], ref h2.Components[s]);
-                    }
+                    var entity = new Entity(ids[row], vers[row], (ushort)_world.WorldId);
+                    action(entity, ref h1.Components[row], ref h2.Components[row]);
                 }
             }
         }
     }
-
-    public readonly ref struct ChunkSequence<T1> where T1 : unmanaged
-    {
-        private readonly Archetype[] _archetypes;
-        private readonly int _count;
-        private readonly World _world;
-        internal ChunkSequence(Archetype[] archetypes, int count, World world) { _archetypes = archetypes; _count = count; _world = world; }
-        public SingleEnumerator<T1> GetEnumerator() => new(_archetypes, _count, _world);
-    }
-
-    public ref struct SingleEnumerator<T1> where T1 : unmanaged
-    {
-        private readonly Archetype[] _archetypes;
-        private readonly int _archCount;
-        private readonly World _world;
-        private int _archIndex;
-        private int _chunkIndex;
-        private Chunk? _currentChunk;
-        private bool _disallowEntered;
-
-        internal SingleEnumerator(Archetype[] archetypes, int archCount, World world)
-        {
-            _archetypes = archetypes;
-            _archCount = archCount;
-            _world = world;
-            _archIndex = 0;
-            _chunkIndex = -1;
-            _currentChunk = null;
-            _disallowEntered = false;
-        }
-
-        public bool MoveNext()
-        {
-            if (!_disallowEntered)
-            {
-                _world.EnterDisallowState();
-                _disallowEntered = true;
-            }
-            _chunkIndex++;
-            while (_archIndex < _archCount)
-            {
-                var arch = _archetypes[_archIndex];
-                if (_chunkIndex < arch.Chunks.Count)
-                {
-                    _currentChunk = arch.Chunks[_chunkIndex];
-                    return true;
-                }
-                _archIndex++;
-                _chunkIndex = 0;
-            }
-            _currentChunk = null;
-            return false;
-        }
-
-        public readonly SingleChunk<T1> Current
-        {
-            get
-            {
-                var c = _currentChunk!;
-                int si = ComponentType<T1>.StructIndex;
-                return new SingleChunk<T1>(
-                    ((StructHeap<T1>)c.Columns[c.GetColumnIndex(si)]).Components.AsSpan(0, c.Count),
-                    c.EntityIds.AsSpan(0, c.Count),
-                    c.Count);
-            }
-        }
-
-        public void Dispose()
-        {
-            if (_disallowEntered)
-            {
-                _world.ExitDisallowState();
-                _disallowEntered = false;
-            }
-        }
-    }
-
-    public readonly ref struct SingleChunk<T1> where T1 : unmanaged
-    {
-        public readonly Span<T1> Comp;
-        public readonly Span<int> Entities;
-        public readonly int Length;
-        internal SingleChunk(Span<T1> comp, Span<int> entities, int length)
-        { Comp = comp; Entities = entities; Length = length; }
-        public ref T1 this[int index] => ref Comp[index];
-    }
-
-    // ── QueryBuilder ──
 
     public struct QueryBuilder
     {
@@ -283,5 +193,4 @@ namespace LeanECS
                 ComponentRegistry.Register<T>();
         }
     }
-
 }
